@@ -1142,15 +1142,17 @@ async function renderReklamy(){
     reklamyLoading=true;
     v.innerHTML=`<div style="padding:40px;text-align:center;color:var(--text3)">⏳ Načítám reklamy…</div>`;
     try{
-      const [sm,hv]=await Promise.all([
+      const [sm,hv,kt,kr]=await Promise.all([
         sbGet('/rest/v1/crm_spend_mesacne?select=*&limit=2000'),
-        sbGet('/rest/v1/crm_hot_videa_7d?select=*&limit=500')
+        sbGet('/rest/v1/crm_hot_videa_7d?select=*&limit=500'),
+        sbGet('/rest/v1/crm_kanaly_tydne?select=*&order=tyden.desc&limit=2000').catch(()=>[]),
+        sbGet('/rest/v1/crm_kanaly_reklamy?select=*&order=spend.desc&limit=500').catch(()=>[])
       ]);
-      reklamyData={sm:sm||[],hv:hv||[]};
+      reklamyData={sm:sm||[],hv:hv||[],kt:kt||[],kr:kr||[]};
     }catch(e){v.innerHTML=`<div style="padding:30px;color:#ef4444">Chyba načtení reklam: ${esc(e.message)}</div>`;reklamyLoading=false;return;}
     reklamyLoading=false;
   }
-  const {sm,hv}=reklamyData;
+  const {sm,hv,kt,kr}=reklamyData;
   const n=x=>parseFloat(x)||0;
   const fmt=x=>Number(x).toLocaleString('cs',{maximumFractionDigits:2});
   const eur=x=>fmt(x)+' €';
@@ -1174,6 +1176,61 @@ async function renderReklamy(){
       ${c('Dohodnuté',fmt(dh),'','#22c55e')}
       ${c('Cena za lead (CRM)',cpl!=null?eur(cpl.toFixed(2)):'—','',cpl==null?'var(--text3)':cpl<=15?'#22c55e':cpl<=30?'#f59e0b':'#ef4444')}
     </div>`;
+  // ── KANÁLY: AI funnel / Marketing funnel / FB formulář ──
+  {
+    const per=window.kanalyObdobi||'30';
+    const cutoff=per==='vse'?null:new Date(Date.now()-parseInt(per)*864e5);
+    const rows=kt.filter(r=>!cutoff||new Date(r.tyden)>=new Date(cutoff.getTime()-6*864e5));
+    const KAN=['AI videa funnel','Marketing funnel','FB formulář','Bez reklamy (web, doporučení, Kuba)'];
+    const KCOL={'AI videa funnel':'#8b5cf6','Marketing funnel':'#0ea5e9','FB formulář':'#f97316','Bez reklamy (web, doporučení, Kuba)':'#64748b'};
+    const agg=k=>{const r=rows.filter(x=>x.kanal===k);const t=f=>r.reduce((s,x)=>s+n(x[f]),0);
+      return{spend:t('spend'),leady:t('leady_crm'),kval:t('kvalitni'),zak:t('zakaznici'),nerel:t('nerelevantni'),prod:t('prodeje_eur'),clicks:t('clicks')};};
+    const btn=(v,l)=>`<button onclick="window.kanalyObdobi='${v}';renderReklamy()" style="padding:4px 10px;border-radius:6px;border:1px solid var(--border);background:${per===v?'var(--accent,#3b82f6)':'var(--bg2)'};color:${per===v?'#fff':'var(--text2)'};font-size:.7rem;cursor:pointer">${l}</button>`;
+    h+=`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <div style="font-size:.7rem;color:var(--text3);text-transform:uppercase;letter-spacing:.5px">🧭 Kanály – odkud přicházejí leady</div>
+      <div style="display:flex;gap:4px">${btn('7','7 dní')}${btn('30','30 dní')}${btn('90','90 dní')}${btn('vse','Vše')}</div></div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-bottom:16px">`;
+    KAN.forEach(k=>{const a=agg(k);const col=KCOL[k];
+      const cpl=a.leady?a.spend/a.leady:null,cpq=a.kval?a.spend/a.kval:null;
+      h+=`<div style="background:var(--bg2);border:1px solid var(--border);border-left:4px solid ${col};border-radius:8px;padding:10px 12px">
+        <div style="font-weight:700;font-size:.85rem;margin-bottom:6px;color:${col}">${esc(k)}</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;font-size:.74rem">
+          <div style="color:var(--text3)">Útrata</div><div style="text-align:right;font-weight:700;color:#f97316">${a.spend?eur(a.spend.toFixed(0)):'—'}</div>
+          <div style="color:var(--text3)">Leady (CRM)</div><div style="text-align:right;font-weight:700">${fmt(a.leady)}</div>
+          <div style="color:var(--text3)">Kvalitní</div><div style="text-align:right;font-weight:700;color:#22c55e">${fmt(a.kval)}</div>
+          <div style="color:var(--text3)">Zákazníci</div><div style="text-align:right;font-weight:700;color:#22c55e">${fmt(a.zak)}${a.prod?` · ${eur(a.prod.toFixed(0))}`:''}</div>
+          <div style="color:var(--text3)">Nerelevantní</div><div style="text-align:right;color:#ef4444">${fmt(a.nerel)}</div>
+          <div style="color:var(--text3)">Cena / lead</div><div style="text-align:right;font-weight:700">${cpl!=null&&a.spend?eur(cpl.toFixed(0)):'—'}</div>
+          <div style="color:var(--text3)">Cena / kvalitní lead</div><div style="text-align:right;font-weight:700">${cpq!=null&&a.spend?eur(cpq.toFixed(0)):'—'}</div>
+        </div></div>`;});
+    h+=`</div>`;
+    // týdenní tabulka
+    const weeks=[...new Set(rows.map(r=>r.tyden))].sort().reverse();
+    if(weeks.length){
+      const th2=(s,al='left')=>`<th style="text-align:${al};padding:7px 9px;font-size:.64rem;color:var(--text3);text-transform:uppercase;border-bottom:1px solid var(--border);white-space:nowrap">${s}</th>`;
+      const td2=(s,st='')=>`<td style="padding:6px 9px;border-bottom:1px solid var(--border);font-size:.76rem;white-space:nowrap;${st}">${s}</td>`;
+      h+=`<div style="font-size:.7rem;color:var(--text3);text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px">📆 Po týdnech</div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;overflow:auto;margin-bottom:16px"><table style="width:100%;border-collapse:collapse">
+      <thead><tr>${th2('Týden od')}${th2('Kanál')}${th2('Útrata','right')}${th2('Leady','right')}${th2('Kvalitní','right')}${th2('Nerel.','right')}${th2('€/lead','right')}${th2('€/kvalitní','right')}</tr></thead><tbody>`;
+      weeks.forEach(w=>{rows.filter(r=>r.tyden===w).sort((a,b)=>KAN.indexOf(a.kanal)-KAN.indexOf(b.kanal)).forEach(r=>{
+        h+=`<tr>${td2(new Date(w).toLocaleDateString('cs',{day:'numeric',month:'numeric'}))}${td2(`<span style="color:${KCOL[r.kanal]||'var(--text2)'};font-weight:600">${esc(r.kanal)}</span>`)}
+        ${td2(n(r.spend)?eur(n(r.spend).toFixed(0)):'—','text-align:right;color:#f97316')}${td2(fmt(n(r.leady_crm)),'text-align:right')}
+        ${td2(fmt(n(r.kvalitni)),'text-align:right;color:#22c55e;font-weight:600')}${td2(fmt(n(r.nerelevantni)),'text-align:right;color:#ef4444')}
+        ${td2(r.cena_za_lead!=null?eur(n(r.cena_za_lead).toFixed(0)):'—','text-align:right')}${td2(r.cena_za_kvalitni!=null?eur(n(r.cena_za_kvalitni).toFixed(0)):'—','text-align:right;font-weight:700')}</tr>`;});});
+      h+=`</tbody></table></div>`;
+    }
+    // reklamy podle kanálu
+    if(kr.length){
+      h+=`<div style="font-size:.7rem;color:var(--text3);text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px">🎯 Adsety a reklamy (celkem)</div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;overflow:auto;margin-bottom:16px"><table style="width:100%;border-collapse:collapse"><tbody>`;
+      kr.forEach(r=>{h+=`<tr><td style="padding:6px 9px;border-bottom:1px solid var(--border);font-size:.74rem;white-space:nowrap;color:${KCOL[r.kanal]||'var(--text2)'};font-weight:600">${esc(r.kanal)}</td>
+        <td style="padding:6px 9px;border-bottom:1px solid var(--border);font-size:.74rem;white-space:nowrap">${esc(r.adset_name||'')} · ${esc(r.ad_name||'')}</td>
+        <td style="padding:6px 9px;border-bottom:1px solid var(--border);font-size:.7rem;color:var(--text3);white-space:nowrap">${esc(r.od||'')} → ${esc(r.do_||'')}</td>
+        <td style="padding:6px 9px;border-bottom:1px solid var(--border);font-size:.76rem;text-align:right;color:#f97316;white-space:nowrap">${eur(n(r.spend).toFixed(0))}</td>
+        <td style="padding:6px 9px;border-bottom:1px solid var(--border);font-size:.72rem;text-align:right;color:var(--text3);white-space:nowrap">${fmt(n(r.clicks))} kliků</td></tr>`;});
+      h+=`</tbody></table></div>`;
+    }
+  }
   // Hot videa sorted by cena_za_lead_crm asc, nulls last
   const hot=[...hv].sort((a,b)=>{
     const A=a.cena_za_lead_crm,B=b.cena_za_lead_crm;
@@ -1215,7 +1272,7 @@ async function renderReklamy(){
       </tr>`).join('')}
       </tbody></table></div>`;
   }
-  h+=`<div style="font-size:.65rem;color:var(--text3);margin-top:8px">Data: crm_spend_mesacne + crm_hot_videa_7d · spend z Mety se aktualizuje každé ráno · jen pro čtení</div></div>`;
+  h+=`<div style="font-size:.65rem;color:var(--text3);margin-top:8px">Data: crm_kanaly_tydne + crm_kanaly_reklamy + crm_spend_mesacne · Meta se importuje každé ráno v 6:47 · jen pro čtení</div></div>`;
   v.innerHTML=h;
 }
 
