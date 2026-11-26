@@ -843,6 +843,7 @@ async function init(){
         followup:d.followup||'',
         myNotes:d.my_notes||'',
         poz,
+        _orig:crmSnap(d,migrateStav(rawStav),poz),
       };
     });
     // Kubovy leady, které nejsou v mém seznamu (např. importované jen jemu)
@@ -852,7 +853,7 @@ async function init(){
       return{...s,_id:-s.id,_kubaOnly:true,sales_assigned:true,
         stav:migrateStav(d.stav||''),poz:d.poz||'',
         prodej_castka:d.prodej_castka||'',prodej_produkt:d.prodej_produkt||'',prodej_note:d.prodej_note||'',
-        followup:d.followup||'',myNotes:d.my_notes||''};
+        followup:d.followup||'',myNotes:d.my_notes||'',_orig:crmSnap(d,migrateStav(d.stav||''),d.poz||'')};
     });
     showSync('✅ '+leads.length+' leadů · '+new Date().toLocaleTimeString('cs',{hour:'2-digit',minute:'2-digit'}),'#16a34a');
     render();
@@ -894,26 +895,60 @@ async function logActivity(lead,action,opts={}){
   }catch(e){/* log silently */}
 }
 
+// ── Ochrana proti přepisu: ukládáme jen pole, která uživatel opravdu změnil ──
+const CRM_FIELDS={stav:'stav',poz:'poz',prodej_castka:'prodej_castka',prodej_produkt:'prodej_produkt',prodej_note:'prodej_note',followup:'followup',myNotes:'my_notes'};
+function crmSnap(d,stav,poz){return{stav:stav||'',poz:poz||'',prodej_castka:String(d.prodej_castka??''),prodej_produkt:d.prodej_produkt||'',prodej_note:d.prodej_note||'',followup:d.followup?String(d.followup).slice(0,10):'',myNotes:d.my_notes||''};}
+function crmApplyRow(lead,row){
+  if(!row)return;
+  const snap=crmSnap(row,migrateStav(row.stav||''),row.poz||'');
+  Object.assign(lead,{stav:snap.stav,poz:snap.poz||lead.poz||'',prodej_castka:snap.prodej_castka,prodej_produkt:snap.prodej_produkt,prodej_note:snap.prodej_note,followup:snap.followup,myNotes:snap.myNotes,_orig:snap});
+}
+async function refreshCrmData(){
+  try{
+    const[cs,scd]=await Promise.all([sbGet('/rest/v1/crm_data?limit=5000'),sbGet('/rest/v1/sales_crm_data?limit=5000')]);
+    const cm={};(cs||[]).forEach(r=>{cm[r.email]=r;});
+    const scm={};(scd||[]).forEach(r=>{scm[r.email]=r;});
+    let changed=false;
+    for(const l of leads.concat(kubaOnly)){
+      if(l===currentLead)continue; // rozpracovaný lead nepřepisujeme
+      const row=l.sales_assigned?(scm[l.email]||cm[l.email]):cm[l.email];
+      if(!row)continue;
+      const snap=crmSnap(row,migrateStav(row.stav||''),row.poz||'');
+      if(JSON.stringify(snap)!==JSON.stringify(l._orig||{})){crmApplyRow(l,row);changed=true;}
+    }
+    if(changed){renderStatsBar();if(currentTab==='table'){if(isMobile())renderCards();else renderTable();}}
+  }catch(e){}
+}
+window.addEventListener('focus',()=>refreshCrmData());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshCrmData();});
+setInterval(()=>{if(!document.hidden)refreshCrmData();},60000);
+
 async function saveToApi(lead,oldStav,passedOldNotes){
   showSync('💾 Ukládám…','#d97706');
   try{
     const idx=leads.findIndex(l=>l.email===lead.email);
     // passedOldNotes must be captured BEFORE mutating lead/currentLead
     const oldNotes=passedOldNotes!==undefined?passedOldNotes:(idx>=0?(leads[idx].myNotes||''):'');
-    if(idx>=0)leads[idx]={...leads[idx],...lead};
-    const data={
-      stav:lead.stav,
-      poz:lead.poz||null,
-      prodej_castka:lead.prodej_castka||null,
-      prodej_produkt:lead.prodej_produkt||null,
-      prodej_note:lead.prodej_note||null,
-      followup:lead.followup||null,
-      my_notes:lead.myNotes||null,
-      updated_at:new Date().toISOString()
-    };
+    const orig=lead._orig||(idx>=0?leads[idx]._orig:null)||{};
+    // Jen pole, která se oproti načteným datům opravdu změnila
+    const data={};
+    for(const[k,col]of Object.entries(CRM_FIELDS)){
+      const nv=String(lead[k]??''),ov=String(orig[k]??'');
+      if(nv!==ov)data[col]=lead[k]||null;
+    }
     const enc=encodeURIComponent(lead.email);
     // Pro předané leady: sdílený zdroj pravdy je sales_crm_data (čte i Kuba)
     const table=lead.sales_assigned?'sales_crm_data':'crm_data';
+    if(!Object.keys(data).length){showSync('✅ Beze změn','#16a34a');return;}
+    // Poznámky: když je mezitím někdo (Claude) doplnil v databázi, připojíme jen tvůj nový text
+    if('my_notes' in data){
+      try{
+        const cur=await (await fetch(SB+'/rest/v1/'+table+'?select=my_notes&email=eq.'+enc,{headers:H})).json();
+        const dbN=(cur&&cur[0]&&cur[0].my_notes)||'';const o=orig.myNotes||'';const nn=lead.myNotes||'';
+        if(dbN!==o&&nn.startsWith(o))data.my_notes=(dbN+nn.slice(o.length))||null;
+      }catch(e){}
+    }
+    data.updated_at=new Date().toISOString();
     const pr=await fetch(SB+'/rest/v1/'+table+'?email=eq.'+enc,{
       method:'PATCH',
       headers:{...H,'Prefer':'return=representation'},
@@ -921,6 +956,7 @@ async function saveToApi(lead,oldStav,passedOldNotes){
     });
     if(!pr.ok)throw new Error(await pr.text());
     const updated=await pr.json();
+    if(updated&&updated[0]){crmApplyRow(lead,updated[0]);if(idx>=0&&leads[idx]!==lead)crmApplyRow(leads[idx],updated[0]);}
     if(!updated||updated.length===0){
       const ir=await fetch(SB+'/rest/v1/'+table,{
         method:'POST',
@@ -928,6 +964,7 @@ async function saveToApi(lead,oldStav,passedOldNotes){
         body:JSON.stringify({email:lead.email,...data})
       });
       if(!ir.ok)throw new Error(await ir.text());
+      lead._orig=crmSnap({prodej_castka:lead.prodej_castka,prodej_produkt:lead.prodej_produkt,prodej_note:lead.prodej_note,followup:lead.followup,my_notes:lead.myNotes},lead.stav,lead.poz);
     }
     showSync('✅ Uloženo','#16a34a');
     if(oldStav!==undefined&&oldStav!==lead.stav)
@@ -1627,6 +1664,18 @@ function renderEmail(){
 // ── Panel ─────────────────────────────────────────────────────
 function openLead(id){
   const l=leads.find(x=>x._id===id)||kubaOnly.find(x=>x._id===id);if(!l)return;
+  // nejdřív stáhni aktuální stav z databáze, ať v panelu nejsou stará data
+  {const t=l.sales_assigned?'sales_crm_data':'crm_data';
+   fetch(SB+'/rest/v1/'+t+'?email=eq.'+encodeURIComponent(l.email),{headers:H}).then(r=>r.json()).then(rows=>{
+     if(!rows||!rows[0]||currentLead!==l)return;
+     const snap=crmSnap(rows[0],migrateStav(rows[0].stav||''),rows[0].poz||'');
+     if(JSON.stringify(snap)===JSON.stringify(l._orig||{}))return;
+     crmApplyRow(l,rows[0]);
+     document.getElementById('pStage').value=l.stav||'';document.getElementById('pPoz').value=l.poz||getPoz(l.stav)||'';
+     document.getElementById('pFollowup').value=l.followup||'';document.getElementById('pCastka').value=l.prodej_castka||'';
+     document.getElementById('pProdukt').value=l.prodej_produkt||'';document.getElementById('pProdejNote').value=l.prodej_note||'';
+     document.getElementById('pNotes').value=l.myNotes||'';
+   }).catch(()=>{});}
   currentLead=l;
   document.getElementById('pName').innerHTML=(isKuba(l)?kubaBadge(l):'')+esc(l.jmeno||'Neznámý');
   document.getElementById('pFirma').textContent=l.firma||(l.datum?'Datum: '+l.datum:'');
@@ -1714,8 +1763,9 @@ function savePozFromPanel(){
 
 function closePanel(){
   if(currentLead){
+    const prevStav=currentLead.stav;
     currentLead.stav=document.getElementById('pStage').value;
-    currentLead.poz=getPoz(currentLead.stav); // odvozeno ze stav
+    if(currentLead.stav!==prevStav)currentLead.poz=getPoz(currentLead.stav); // odvozeno ze stav jen při změně fáze
     currentLead.followup=document.getElementById('pFollowup').value;
     currentLead.myNotes=document.getElementById('pNotes').value;
     currentLead.prodej_castka=document.getElementById('pCastka').value;
